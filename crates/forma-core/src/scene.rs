@@ -122,6 +122,9 @@ pub struct Scene {
     /// Length unit of model coordinates (default metre); declared/converted by unit-aware exporters.
     pub unit: Unit,
     pub strict_manifold: bool,
+    /// When true (`--game` mode), open-boundary surfaces (e.g. foliage cards, open-bottom props)
+    /// pass strict validation as long as they have consistent winding, NM=0, and NaN=0.
+    pub allow_open_surfaces: bool,
     pub allow_fs_import: bool,
     pub max_faces_per_part: usize,
     pub max_statements: usize,
@@ -147,6 +150,7 @@ impl Scene {
             op_counter: 0,
             unit: Unit::default(),
             strict_manifold: false,
+            allow_open_surfaces: false,
             allow_fs_import: true,
             max_faces_per_part: 200_000,
             max_statements: 4_096,
@@ -493,7 +497,8 @@ impl Scene {
                     reason: "empty result: no geometry is left (for cut/intersect the tool contains the part, the operands do not overlap, or what remains is thinner than the boolean tolerance)".into(),
                 });
             }
-            if !inv.watertight || !inv.consistent_winding || inv.non_manifold_edges > 0 || inv.nan_verts > 0 {
+            let is_open_ok = self.allow_open_surfaces && inv.boundary_edges > 0;
+            if (!is_open_ok && !inv.watertight) || !inv.consistent_winding || inv.non_manifold_edges > 0 || inv.nan_verts > 0 {
                 return Err(SceneError::InvariantViolation {
                     part: name,
                     reason: format!(
@@ -506,7 +511,7 @@ impl Scene {
                     ),
                 });
             }
-            if inv.has_negligible_volume() {
+            if !is_open_ok && inv.has_negligible_volume() {
                 return Err(SceneError::InvariantViolation {
                     part: name,
                     reason: format!(
@@ -851,9 +856,17 @@ impl Scene {
         let mut lines = vec![String::new()];
 
         let mut all_manifold = true;
+        let mut total_tris: usize = 0;
         for (name, entry) in &self.parts {
             let inv = &entry.inv;
-            if !inv.watertight || !inv.consistent_winding || inv.non_manifold_edges > 0 || inv.nan_verts > 0 || inv.has_negligible_volume() {
+            total_tris += inv.tris;
+            let is_open_ok = self.allow_open_surfaces && inv.boundary_edges > 0;
+            if (!is_open_ok && !inv.watertight)
+                || !inv.consistent_winding
+                || inv.non_manifold_edges > 0
+                || inv.nan_verts > 0
+                || (!is_open_ok && inv.has_negligible_volume())
+            {
                 all_manifold = false;
                 warnings.push(format!(
                     "part '{name}' invalid solid (WT={} CW={} NM={} B={} vol={:.3e})",
@@ -895,9 +908,9 @@ impl Scene {
 
         let status = if all_manifold { "OK" } else { "ERR" };
         lines[0] = if self.unit == Unit::default() {
-            format!("{status} [{elapsed_ms:.2}ms] parts={}", self.parts.len())
+            format!("{status} [{elapsed_ms:.2}ms] parts={} tris={total_tris}", self.parts.len())
         } else {
-            format!("{status} [{elapsed_ms:.2}ms] parts={} unit={}", self.parts.len(), self.unit)
+            format!("{status} [{elapsed_ms:.2}ms] parts={} unit={} tris={total_tris}", self.parts.len(), self.unit)
         };
 
         let mut diff_parts = Vec::new();

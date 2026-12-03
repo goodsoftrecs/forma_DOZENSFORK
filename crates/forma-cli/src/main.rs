@@ -223,6 +223,8 @@ fn main() {
     let mut dialect = Dialect::Pipe;
     let mut unit: Option<Unit> = None;
     let mut strict = true;
+    let mut game_mode = false;
+    let mut max_tris: Option<usize> = None;
     let mut as_json = false;
     let mut export_scene = false;
     let mut out_path: Option<PathBuf> = None;
@@ -355,6 +357,21 @@ fn main() {
                 strict = false;
                 i += 1;
             }
+            "--game" => {
+                game_mode = true;
+                i += 1;
+            }
+            "--max-tris" => {
+                if i + 1 >= args.len() {
+                    eprintln!("ERR: --max-tris requires a positive integer");
+                    process::exit(2);
+                }
+                max_tris = Some(args[i + 1].parse().unwrap_or_else(|_| {
+                    eprintln!("ERR: invalid --max-tris '{}': expected positive integer", args[i + 1]);
+                    process::exit(2);
+                }));
+                i += 2;
+            }
             "--json" => {
                 as_json = true;
                 i += 1;
@@ -429,17 +446,25 @@ fn main() {
 
     let mut scene = Scene::new();
     scene.strict_manifold = strict;
+    scene.allow_open_surfaces = game_mode;
     if let Some(u) = unit {
         scene.unit = u;
     }
 
     match eval_script(&mut scene, dialect, &src) {
         Ok(obs) => {
-            if strict && !obs.ok {
+            let total_tris: usize = obs.parts.values().map(|p| p.tris).sum();
+            let over_tri_budget = max_tris.is_some_and(|limit| total_tris > limit);
+            if (strict && !obs.ok) || over_tri_budget {
                 if as_json {
                     println!("{}", serde_json::to_string(&obs).unwrap());
                 } else {
                     println!("{}", obs.text);
+                    if let Some(limit) = max_tris {
+                        if total_tris > limit {
+                            eprintln!("ERR: triangle budget exceeded (tris={total_tris} > --max-tris {limit})");
+                        }
+                    }
                 }
                 process::exit(3);
             }

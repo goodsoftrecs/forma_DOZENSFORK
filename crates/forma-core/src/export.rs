@@ -302,11 +302,12 @@ pub fn write_glb_bytes_with_unit(mesh: &PolyMesh, yup: bool, unit: Unit) -> Resu
                 s.push(',');
             }
             let name_json = serde_json::to_string(&mat.name).unwrap_or_else(|_| "\"mat\"".to_string());
+            let ds = if mat.double_sided { r#","doubleSided":true"# } else { "" };
             s.push_str(&format!(
-                r#"{{"name":{},"pbrMetallicRoughness":{{"baseColorFactor":[{},{},{},{}],"metallicFactor":{},"roughnessFactor":{}}}}}"#,
+                r#"{{"name":{},"pbrMetallicRoughness":{{"baseColorFactor":[{},{},{},{}],"metallicFactor":{},"roughnessFactor":{}}}{}}}"#,
                 name_json,
                 mat.color[0], mat.color[1], mat.color[2], mat.color[3],
-                mat.metallic, mat.roughness
+                mat.metallic, mat.roughness, ds
             ));
         }
         s.push(']');
@@ -438,17 +439,21 @@ pub fn write_scene_glb_bytes_with_unit(
                 });
                 if has_mats {
                     let mat = &mesh.materials[p.gid];
-                    let key = format!("{}:{:?}:{}:{}", mat.name, mat.color, mat.metallic, mat.roughness);
+                    let key = format!("{}:{:?}:{}:{}:{}", mat.name, mat.color, mat.metallic, mat.roughness, mat.double_sided);
                     let mslot = *mat_dedup.entry(key).or_insert_with(|| {
                         let idx = gltf_materials.len();
-                        gltf_materials.push(serde_json::json!({
+                        let mut mat_obj = serde_json::json!({
                             "name": mat.name,
                             "pbrMetallicRoughness": {
                                 "baseColorFactor": mat.color,
                                 "metallicFactor": mat.metallic,
                                 "roughnessFactor": mat.roughness
                             }
-                        }));
+                        });
+                        if mat.double_sided {
+                            mat_obj["doubleSided"] = serde_json::json!(true);
+                        }
+                        gltf_materials.push(mat_obj);
                         idx
                     });
                     prim["material"] = serde_json::json!(mslot);

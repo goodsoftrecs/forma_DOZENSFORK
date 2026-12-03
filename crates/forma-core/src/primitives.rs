@@ -1073,3 +1073,80 @@ fn rodrigues(v: Vec3, axis: Vec3, angle: f64) -> Vec3 {
     let (s, c) = angle.sin_cos();
     v * c + axis.cross(v) * s + axis * (axis.dot(v) * (1.0 - c))
 }
+
+/// Single-sided open foliage/decal card in the XY plane (normal +Z) with `[0, 1]^2` UVs.
+/// When `bend == 0.0`, emits 1 quad (2 tris). When `bend != 0.0`, emits 2 cupped quads (4 tris)
+/// arching along Z by `bend` across the card's width/height for organic leaf silhouette curvature.
+pub fn make_card(w: f64, h: f64, bend: f64, op_id: u32) -> Result<PolyMesh, String> {
+    if !w.is_finite() || !h.is_finite() || w <= 1e-6 || h <= 1e-6 {
+        return Err(format!("card requires positive finite w, h (got {w}, {h})"));
+    }
+    let hw = w * 0.5;
+    let hh = h * 0.5;
+    let mut m = PolyMesh::new();
+    if !bend.is_finite() || bend.abs() < 1e-6 {
+        let v0 = m.add_vert(Vec3::new(-hw, -hh, 0.0));
+        let v1 = m.add_vert(Vec3::new(hw, -hh, 0.0));
+        let v2 = m.add_vert(Vec3::new(hw, hh, 0.0));
+        let v3 = m.add_vert(Vec3::new(-hw, hh, 0.0));
+        let fi = m.add_face([v0, v1, v2, v3], op_id, Some("front"));
+        m.faces[fi].uvs = vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+    } else {
+        // 2-quad gently bent card along Y (arch peaks at y=0, dips by -bend at y=±hh)
+        let v0 = m.add_vert(Vec3::new(-hw, -hh, -bend));
+        let v1 = m.add_vert(Vec3::new(hw, -hh, -bend));
+        let v2 = m.add_vert(Vec3::new(hw, 0.0, 0.0));
+        let v3 = m.add_vert(Vec3::new(-hw, 0.0, 0.0));
+        let v4 = m.add_vert(Vec3::new(hw, hh, -bend));
+        let v5 = m.add_vert(Vec3::new(-hw, hh, -bend));
+        let f0 = m.add_face([v0, v1, v2, v3], op_id, Some("front"));
+        m.faces[f0].uvs = vec![[0.0, 0.0], [1.0, 0.0], [1.0, 0.5], [0.0, 0.5]];
+        let f1 = m.add_face([v3, v2, v4, v5], op_id, Some("front"));
+        m.faces[f1].uvs = vec![[0.0, 0.5], [1.0, 0.5], [1.0, 1.0], [0.0, 1.0]];
+    }
+    Ok(m)
+}
+
+/// Single-sided open 2D polygon sheet in the XY plane (normal +Z) with normalized `[0, 1]^2` UVs.
+/// Ideal for ultra-low-poly leaf silhouettes (e.g. 5-point leaf = 3 tris instead of 16 tris).
+pub fn make_poly2d(pts: &[(f64, f64)], op_id: u32) -> Result<PolyMesh, String> {
+    if pts.len() < 3 {
+        return Err("poly2d requires at least 3 (x, y) points".into());
+    }
+    let mut area2 = 0.0;
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for i in 0..pts.len() {
+        let (x0, y0) = pts[i];
+        let (x1, y1) = pts[(i + 1) % pts.len()];
+        if !x0.is_finite() || !y0.is_finite() {
+            return Err("poly2d points must be finite".into());
+        }
+        area2 += x0 * y1 - x1 * y0;
+        min_x = min_x.min(x0);
+        max_x = max_x.max(x0);
+        min_y = min_y.min(y0);
+        max_y = max_y.max(y0);
+    }
+    if area2.abs() < 1e-12 {
+        return Err("poly2d polygon has zero area".into());
+    }
+    let mut ordered: Vec<(f64, f64)> = pts.to_vec();
+    if area2 < 0.0 {
+        ordered.reverse();
+    }
+    let dx = (max_x - min_x).max(1e-9);
+    let dy = (max_y - min_y).max(1e-9);
+    let mut m = PolyMesh::new();
+    let mut fv: smallvec::SmallVec<[usize; 4]> = smallvec::SmallVec::with_capacity(ordered.len());
+    let mut uvs: Vec<[f32; 2]> = Vec::with_capacity(ordered.len());
+    for (x, y) in ordered {
+        fv.push(m.add_vert(Vec3::new(x, y, 0.0)));
+        uvs.push([((x - min_x) / dx) as f32, ((y - min_y) / dy) as f32]);
+    }
+    let fi = m.add_face(fv, op_id, Some("front"));
+    m.faces[fi].uvs = uvs;
+    Ok(m)
+}

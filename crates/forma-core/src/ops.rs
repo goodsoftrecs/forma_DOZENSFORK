@@ -2082,3 +2082,43 @@ pub fn decimate_mesh(
     out.ensure_outward_winding();
     Ok(out)
 }
+
+/// Delete faces matching `sel` (e.g. `FaceSelector::Bottom` to cull unseen undersides on game props),
+/// compacting unreferenced vertices and preserving materials, UVs, smoothing, and dome normals.
+pub fn delete_faces(mesh: &PolyMesh, sel: &FaceSelector, op_id: u32) -> Result<PolyMesh, String> {
+    let to_delete: HashSet<usize> = sel.select(mesh).into_iter().collect();
+    if to_delete.is_empty() {
+        return Ok(mesh.clone());
+    }
+    if to_delete.len() >= mesh.faces.len() {
+        return Err("delete_faces: cannot delete all faces of a mesh".into());
+    }
+    let mut out = PolyMesh::new();
+    out.materials = mesh.materials.clone();
+    out.smooth_angle_deg = mesh.smooth_angle_deg;
+    out.weighted_normals = mesh.weighted_normals;
+    out.dome_normal_center = mesh.dome_normal_center;
+    let mut remap: Vec<Option<usize>> = vec![None; mesh.verts.len()];
+    for (fi, f) in mesh.faces.iter().enumerate() {
+        if to_delete.contains(&fi) {
+            continue;
+        }
+        let mut nv: SmallVec<[usize; 4]> = SmallVec::with_capacity(f.verts.len());
+        for &vi in &f.verts {
+            let mapped = match remap[vi] {
+                Some(id) => id,
+                None => {
+                    let id = out.add_vert(mesh.verts[vi]);
+                    remap[vi] = Some(id);
+                    id
+                }
+            };
+            nv.push(mapped);
+        }
+        let nfi = out.add_face(nv, op_id, None);
+        out.faces[nfi].mat_id = f.mat_id;
+        out.faces[nfi].tags = f.tags.clone();
+        out.faces[nfi].uvs = f.uvs.clone();
+    }
+    Ok(out)
+}

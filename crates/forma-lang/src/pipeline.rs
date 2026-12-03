@@ -360,6 +360,8 @@ fn max_call_positional(name: &str) -> Option<usize> {
         "arc_tube" => 7,
         "tube" => 3,
         "extrude2d" => 3,
+        "card" | "quad" => 3,
+        "poly2d" | "sheet" => 1,
         "pipe" | "hollow_cyl" => 5,
         "loft" => 2,
         "thread" | "helix" => 5,
@@ -385,7 +387,7 @@ fn max_pipe_positional(op_name: &str) -> Option<usize> {
         "mat" | "material" => 4,
         "mirror" => 2,
         "pattern_linear" | "array" | "pattern_radial" | "radial" => 3,
-        "decimate" | "lod" | "remesh" => 1,
+        "decimate" | "lod" | "remesh" | "dome_normals" | "radial_normals" | "delete_faces" | "cull_faces" => 1,
         "flat" => 0,
         "smooth" | "unwrap" | "uv" => 2,
         "solidify" | "deform" | "bisect" => 3,
@@ -407,6 +409,7 @@ fn check_positional_count(n: usize, max: Option<usize>, allowed_kw: Option<&[&st
 
 const CALL_NAMES: &[&str] = &[
     "box", "cyl", "cylinder", "prism", "cone", "frustum", "sphere", "torus", "revolve", "arc_tube", "tube", "extrude2d",
+    "card", "quad", "poly2d", "sheet",
     "pipe", "hollow_cyl", "loft", "thread", "helix", "sweep", "text3d", "text", "gear", "load", "import", "bezier", "nurbs",
     "bspline", "clearance", "section", "checkpoint", "rollback", "undo", "units", "unit", "del", "remove", "sqrt", "sin",
     "cos", "tan", "asin", "acos", "atan", "atan2", "abs", "deg", "rad",
@@ -416,6 +419,7 @@ const PIPE_OP_NAMES: &[&str] = &[
     "add", "union", "cut", "sub", "diff", "intersect", "bevel", "shell", "extrude", "inset", "subsurf",
     "subdiv", "move", "translate", "rot", "rotate", "scale", "align_z0", "align", "on", "place_on", "mat", "material",
     "color", "mirror", "pattern_linear", "array", "pattern_radial", "radial", "decimate", "lod", "smooth", "flat",
+    "dome_normals", "radial_normals", "delete_faces", "cull_faces",
     "solidify", "deform", "unwrap", "uv", "remesh", "bisect",
 ];
 
@@ -459,6 +463,8 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
         "arc_tube" => &["center", "at", "rx", "r_x", "rz", "r_z", "start", "start_deg", "a0", "end", "end_deg", "a1", "r", "tube_r", "radius", "segs", "segments", "arc_segs", "rot", "rotate", "z0"],
         "tube" => &["points", "pts", "r", "radius", "segs", "segments", "closed", "rot", "rotate", "at", "center", "z0"],
         "extrude2d" => &["points", "pts", "z0", "z1", "holes", "rot", "rotate", "at", "center"],
+        "card" | "quad" => &["w", "width", "sx", "h", "height", "sy", "bend", "curve", "arch", "rot", "rotate", "at", "center", "z0"],
+        "poly2d" | "sheet" => &["pts", "points", "profile", "rot", "rotate", "at", "center", "z0"],
         "pipe" | "hollow_cyl" => &["r_out", "ro", "outer", "r", "r_in", "ri", "inner", "h", "height", "len", "length", "segs", "segments", "axis", "rot", "rotate", "at", "center", "z0"],
         "loft" => &["sections", "profiles", "segs", "segments", "rot", "rotate", "at", "center", "z0"],
         "thread" | "helix" => &["r_minor", "r_min", "r_in", "r0", "r", "r_major", "r_maj", "r_out", "r1", "pitch", "p", "turns", "n", "segs", "segments", "rot", "rotate", "at", "center", "z0"],
@@ -481,12 +487,14 @@ fn allowed_pipe_kwargs(op_name: &str) -> Option<&'static [&'static str]> {
         "move" | "translate" | "rot" | "rotate" | "scale" | "align_z0" | "color" | "flat" => &[],
         "align" => &["axis", "mode", "val", "to"],
         "on" | "place_on" => &["base", "gap"],
-        "mat" | "material" => &["name", "color", "metallic", "m", "roughness", "r", "faces", "tag"],
+        "mat" | "material" => &["name", "color", "metallic", "m", "roughness", "r", "double_sided", "doubleSided", "ds", "faces", "tag"],
         "mirror" => &["axis", "union"],
         "pattern_linear" | "array" => &["count", "n", "step", "union"],
         "pattern_radial" | "radial" => &["count", "n", "r", "radius", "axis", "union"],
         "decimate" | "lod" => &["ratio", "faces", "target_faces"],
         "smooth" => &["angle", "weighted"],
+        "dome_normals" | "radial_normals" => &["center"],
+        "delete_faces" | "cull_faces" => &["faces"],
         "solidify" => &["t", "thickness", "offset", "open_top"],
         "deform" => &["mode", "axis", "path", "corners", "angle", "factor", "subdivs"],
         "unwrap" | "uv" => &["angle", "margin"],
@@ -1513,6 +1521,24 @@ impl<'a> Parser<'a> {
                         .map_err(|e| format!("{ctx}: {e}"))?
                 }
             }
+            "card" | "quad" => {
+                let w = get_num_any(0, &["w", "width", "sx"], None)?;
+                let h = get_num_any(1, &["h", "height", "sy"], Some(w))?;
+                let bend = get_num_any(2, &["bend", "curve", "arch"], Some(0.0))?;
+                forma_core::primitives::make_card(w, h, bend, op_id)
+                    .map_err(|e| format!("{ctx}: {e}"))?
+            }
+            "poly2d" | "sheet" => {
+                let pts = kw
+                    .get("pts")
+                    .or_else(|| kw.get("points"))
+                    .or_else(|| kw.get("profile"))
+                    .or_else(|| pos.first())
+                    .ok_or(format!("{ctx}: missing 2D points [(x,y), ...]"))?
+                    .as_vec2_list(&ctx)?;
+                forma_core::primitives::make_poly2d(&pts, op_id)
+                    .map_err(|e| format!("{ctx}: {e}"))?
+            }
             "pipe" | "hollow_cyl" => {
                 let r_out = get_num_any(0, &["r_out", "ro", "outer", "r"], None)?;
                 let r_in = get_num_any(1, &["r_in", "ri", "inner"], None)?;
@@ -1901,12 +1927,14 @@ impl<'a> Parser<'a> {
                 };
                 let metallic = kw.get("metallic").or_else(|| kw.get("m")).or_else(|| pos.get(2)).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.1) as f32;
                 let roughness = kw.get("roughness").or_else(|| kw.get("r")).or_else(|| pos.get(3)).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.5) as f32;
+                let double_sided = kw.get("double_sided").or_else(|| kw.get("doubleSided")).or_else(|| kw.get("ds")).map(|v| v.as_bool(&ctx)).transpose()?.unwrap_or(false);
                 let tag_filter = kw.get("faces").or_else(|| kw.get("tag")).map(|v| v.as_str(&ctx)).transpose()?;
                 let mat = forma_core::Material {
                     name: mname,
                     color: [col_v.x as f32, col_v.y as f32, col_v.z as f32, 1.0],
                     metallic: metallic.clamp(0.0, 1.0),
                     roughness: roughness.clamp(0.0, 1.0),
+                    double_sided,
                 };
                 mesh.assign_material(mat, tag_filter);
                 Ok(mesh)
@@ -1926,6 +1954,7 @@ impl<'a> Parser<'a> {
                     color: [col_v.x as f32, col_v.y as f32, col_v.z as f32, 1.0],
                     metallic: 0.1,
                     roughness: 0.5,
+                    double_sided: false,
                 };
                 mesh.assign_material(mat, None);
                 Ok(mesh)
@@ -1971,7 +2000,26 @@ impl<'a> Parser<'a> {
             "flat" => {
                 mesh.smooth_angle_deg = None;
                 mesh.weighted_normals = false;
+                mesh.dome_normal_center = None;
                 Ok(mesh)
+            }
+            "dome_normals" | "radial_normals" => {
+                let center = if let Some(v) = kw.get("center").or_else(|| pos.first()) {
+                    v.as_vec3(&ctx)?
+                } else {
+                    mesh.aabb().center()
+                };
+                mesh.dome_normal_center = Some(center);
+                Ok(mesh)
+            }
+            "delete_faces" | "cull_faces" => {
+                let sel_str = kw
+                    .get("faces")
+                    .or_else(|| pos.first())
+                    .ok_or(format!("{ctx}: missing face selector (bottom|top|sides|front|back|...)"))?
+                    .as_str(&ctx)?;
+                let sel = FaceSelector::parse_simple(sel_str).map_err(|e| format!("{ctx}: {e}"))?;
+                forma_core::ops::delete_faces(&mesh, &sel, op_id).map_err(|e| format!("{ctx}: {e}"))
             }
             "solidify" => {
                 let t = kw.get("t").or_else(|| kw.get("thickness")).or_else(|| pos.first())

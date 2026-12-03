@@ -14,6 +14,8 @@ pub struct Material {
     pub color: [f32; 4],
     pub metallic: f32,
     pub roughness: f32,
+    #[serde(default)]
+    pub double_sided: bool,
 }
 
 impl Default for Material {
@@ -23,6 +25,7 @@ impl Default for Material {
             color: [0.78, 0.80, 0.84, 1.0],
             metallic: 0.1,
             roughness: 0.55,
+            double_sided: false,
         }
     }
 }
@@ -96,6 +99,8 @@ pub struct PolyMesh {
     pub smooth_angle_deg: Option<f64>,
     #[serde(default)]
     pub weighted_normals: bool,
+    #[serde(default)]
+    pub dome_normal_center: Option<Vec3>,
     next_lineage: LineageId,
 }
 
@@ -113,16 +118,32 @@ impl PolyMesh {
             materials: Vec::new(),
             smooth_angle_deg: None,
             weighted_normals: false,
+            dome_normal_center: None,
             next_lineage: 1,
         }
     }
 
-    /// Compute per-face-corner shading normals respecting `smooth_angle_deg` and `weighted_normals`.
-    /// When `smooth_angle_deg` is `None`, returns flat face normals with guaranteed unit-length
-    /// fallback from incident non-degenerate faces on collinear/micro-sliver faces.
+    /// Compute per-face-corner shading normals respecting `dome_normal_center`, `smooth_angle_deg`,
+    /// and `weighted_normals`. When `dome_normal_center` is `Some(c)`, normals radiate outward from `c`
+    /// (stylized foliage / bush-cage normal transfer).
     pub fn compute_corner_normals(&self) -> Vec<Vec<Vec3>> {
         let nf = self.faces.len();
         let face_n: Vec<Vec3> = (0..nf).map(|fi| self.face_normal(fi)).collect();
+        if let Some(center) = self.dome_normal_center {
+            return (0..nf)
+                .map(|fi| {
+                    let fallback = if face_n[fi].len_sq() > 1e-18 { face_n[fi] } else { Vec3::Z };
+                    self.faces[fi]
+                        .verts
+                        .iter()
+                        .map(|&vi| {
+                            let d = self.verts[vi] - center;
+                            if d.len_sq() > 1e-12 { d.normalized() } else { fallback }
+                        })
+                        .collect()
+                })
+                .collect();
+        }
         let any_degen = face_n.iter().any(|n| n.len_sq() <= 1e-18);
 
         if self.smooth_angle_deg.is_none() && !any_degen {
