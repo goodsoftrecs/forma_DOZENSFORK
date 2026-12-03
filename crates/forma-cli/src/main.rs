@@ -1,7 +1,7 @@
 //! forma: Unix-composable headless 3D modeling CLI for AI agents.
 //!
 //! Usage:
-//!   forma eval [--dialect pipe|compact] [--unit m|cm|mm|um|in|ft] [--strict|--no-strict] [--json] [--scene] [--out FILE] [--render PNG] [--draw SVG] [file|-]
+//!   forma eval [--dialect pipe|compact] [--unit m|cm|mm|um|in|ft] [--strict|--no-strict] [--json] [--scene] [--model NAME [--iter LABEL] [--models-dir DIR] [--format EXT] [--no-render]] [--out FILE] [--render PNG] [--draw SVG] [file|-]
 //!   forma render [--scene] [--size 512] [--view quad|front|back|right|left|top|iso] --out preview.png [file|-]
 //!   forma draw [--scene] --out blueprint.svg [file|-]
 //!   forma spec [--dialect pipe|compact] [--topic TOPIC] [--gbnf]
@@ -10,22 +10,28 @@
 use forma_core::{Scene, Unit};
 use forma_lang::{eval_script, spec_topic, Dialect, SPEC_COMPACT, SPEC_PIPE, SPEC_PIPE_GBNF};
 use std::io::{self, Read};
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::process;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+const DEFAULT_MODELS_DIR_NAME: &str = "forma_Created_Models";
 
 fn print_help() {
     println!(
         "forma {VERSION} — pure-Rust headless 3D polyhedral modeling engine for AI agents\n\
          \n\
          USAGE:\n\
-           forma eval [--dialect pipe|compact] [--unit m|cm|mm|um|in|ft] [--strict|--no-strict] [--json] [--scene] [--out path.(glb|obj|stl|3mf|step|blend)] [--render preview.png] [--size 512] [--view quad|front|back|right|left|top|iso] [--draw blueprint.svg] [file|-]\n\
+           forma eval [--dialect pipe|compact] [--unit m|cm|mm|um|in|ft] [--strict|--no-strict] [--json] [--scene] [--model NAME [--iter LABEL] [--models-dir DIR] [--format glb|obj|stl|3mf|step|blend] [--no-render]] [--out path.(glb|obj|stl|3mf|step|blend)] [--render preview.png] [--size 512] [--view quad|front|back|right|left|top|iso] [--draw blueprint.svg] [file|-]\n\
            forma render [--scene] [--size 512] [--view quad|front|back|right|left|top|iso] --out preview.png [file|-]\n\
            forma draw [--scene] --out blueprint.svg [file|-]\n\
            forma spec [--dialect pipe|compact] [--topic TOPIC] [--gbnf]\n\
            forma version | --version | -V\n\
            forma --help\n\
+         \n\
+         MODEL ITERATION OUTPUT (--model NAME):\n\
+           Automatically creates <models_dir>/<NAME>/v001/ (auto-incrementing v002, v003, ...)\n\
+           and saves <NAME>.forma, <NAME>.<format> (default glb), and <NAME>_preview.png.\n\
+           <models_dir> resolves from: --models-dir > FORMA_MODELS_DIR env > sibling '{DEFAULT_MODELS_DIR_NAME}' > ./{DEFAULT_MODELS_DIR_NAME}.\n\
          \n\
          EXIT CODES:\n\
            0  Success\n\
@@ -36,6 +42,96 @@ fn print_help() {
          Reads modeling commands from file or stdin, runs automatic topological invariant checks,\n\
          emits compact spatial/topological diagnostics to stdout, and exports deterministically."
     );
+}
+
+fn sanitize_segment(raw: &str, kind: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{kind} cannot be empty"));
+    }
+    if trimmed.contains("..") || trimmed.contains('/') || trimmed.contains('\\') {
+        return Err(format!("{kind} '{raw}' cannot contain path separators or '..'"));
+    }
+    let cleaned: String = trimmed
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let cleaned = cleaned.trim_matches('_').to_string();
+    if cleaned.is_empty() {
+        return Err(format!("{kind} '{raw}' has no valid characters"));
+    }
+    Ok(cleaned)
+}
+
+fn resolve_models_root(explicit: Option<&Path>) -> PathBuf {
+    if let Some(dir) = explicit {
+        return dir.to_path_buf();
+    }
+    if let Ok(env_dir) = std::env::var("FORMA_MODELS_DIR") {
+        let trimmed = env_dir.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        // Walk up from the executable to locate an existing sibling forma_Created_Models
+        // or the Cargo workspace root (Cargo.toml) whose parent holds forma_Created_Models.
+        let mut cur = exe.parent();
+        for _ in 0..5 {
+            let Some(dir) = cur else { break };
+            let candidate = dir.join(DEFAULT_MODELS_DIR_NAME);
+            if candidate.is_dir() {
+                return candidate;
+            }
+            if dir.join("Cargo.toml").is_file() {
+                if let Some(parent) = dir.parent() {
+                    return parent.join(DEFAULT_MODELS_DIR_NAME);
+                }
+            }
+            cur = dir.parent();
+        }
+    }
+    PathBuf::from(DEFAULT_MODELS_DIR_NAME)
+}
+
+fn parse_iteration_number(name: &str) -> Option<u32> {
+    let rest = name.strip_prefix('v').or_else(|| name.strip_prefix('V'))?;
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    let after = &rest[digits.len()..];
+    if !after.is_empty() && !after.starts_with('_') && !after.starts_with('-') {
+        return None;
+    }
+    digits.parse::<u32>().ok()
+}
+
+fn next_iteration_label(model_dir: &Path) -> String {
+    let mut max_n: u32 = 0;
+    if let Ok(entries) = std::fs::read_dir(model_dir) {
+        for entry in entries.flatten() {
+            if entry.path().is_dir() {
+                if let Some(name) = entry.file_name().to_str() {
+                    if let Some(n) = parse_iteration_number(name) {
+                        max_n = max_n.max(n);
+                    }
+                }
+            }
+        }
+    }
+    format!("v{:03}", max_n + 1)
+}
+
+fn is_bare_filename(path: &Path) -> bool {
+    let mut comps = path.components();
+    matches!(comps.next(), Some(Component::Normal(_))) && comps.next().is_none()
 }
 
 fn main() {
@@ -135,10 +231,51 @@ fn main() {
     let mut render_size: usize = 512;
     let mut render_view: String = "quad".into();
     let mut in_file: Option<String> = None;
+    let mut model_name: Option<String> = None;
+    let mut iter_label: Option<String> = None;
+    let mut models_dir: Option<PathBuf> = None;
+    let mut model_format: String = "glb".into();
+    let mut no_render = false;
 
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
+            "--model" | "-m" => {
+                if i + 1 >= args.len() {
+                    eprintln!("ERR: --model requires a model name");
+                    process::exit(2);
+                }
+                model_name = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--iter" => {
+                if i + 1 >= args.len() {
+                    eprintln!("ERR: --iter requires an iteration label (e.g. v001 or v002_bevel)");
+                    process::exit(2);
+                }
+                iter_label = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--models-dir" => {
+                if i + 1 >= args.len() {
+                    eprintln!("ERR: --models-dir requires a directory path");
+                    process::exit(2);
+                }
+                models_dir = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--format" | "-f" => {
+                if i + 1 >= args.len() {
+                    eprintln!("ERR: --format requires an extension (glb|obj|stl|3mf|step|blend)");
+                    process::exit(2);
+                }
+                model_format = args[i + 1].trim_start_matches('.').to_ascii_lowercase();
+                i += 2;
+            }
+            "--no-render" => {
+                no_render = true;
+                i += 1;
+            }
             "--dialect" | "-d" => {
                 if i + 1 >= args.len() {
                     eprintln!("ERR: --dialect requires value (pipe|compact)");
@@ -241,14 +378,36 @@ fn main() {
         }
     }
 
-    if is_render_cmd && render_path.is_none() {
-        eprintln!("ERR: `forma render` requires `--out preview.png`");
+    if is_render_cmd && render_path.is_none() && model_name.is_none() {
+        eprintln!("ERR: `forma render` requires `--out preview.png` or `--model NAME`");
         process::exit(2);
     }
-    if is_draw_cmd && draw_path.is_none() {
-        eprintln!("ERR: `forma draw` requires `--out blueprint.svg`");
+    if is_draw_cmd && draw_path.is_none() && model_name.is_none() {
+        eprintln!("ERR: `forma draw` requires `--out blueprint.svg` or `--model NAME`");
         process::exit(2);
     }
+
+    let resolved_model = match model_name.as_deref() {
+        Some(raw) => {
+            let safe_model = sanitize_segment(raw, "--model").unwrap_or_else(|e| {
+                eprintln!("ERR: {e}");
+                process::exit(2);
+            });
+            let safe_iter = match iter_label.as_deref() {
+                Some(raw_iter) => Some(sanitize_segment(raw_iter, "--iter").unwrap_or_else(|e| {
+                    eprintln!("ERR: {e}");
+                    process::exit(2);
+                })),
+                None => None,
+            };
+            let root = resolve_models_root(models_dir.as_deref());
+            let model_dir = root.join(&safe_model);
+            let iter_name = safe_iter.unwrap_or_else(|| next_iteration_label(&model_dir));
+            let iter_dir = model_dir.join(&iter_name);
+            Some((safe_model, iter_dir))
+        }
+        None => None,
+    };
 
     let src = match in_file.as_deref() {
         None | Some("-") => {
@@ -276,6 +435,62 @@ fn main() {
 
     match eval_script(&mut scene, dialect, &src) {
         Ok(obs) => {
+            if strict && !obs.ok {
+                if as_json {
+                    println!("{}", serde_json::to_string(&obs).unwrap());
+                } else {
+                    println!("{}", obs.text);
+                }
+                process::exit(3);
+            }
+
+            let mut saved_dir: Option<PathBuf> = None;
+            if let Some((ref safe_model, ref iter_dir)) = resolved_model {
+                if let Err(e) = std::fs::create_dir_all(iter_dir) {
+                    eprintln!("ERR: cannot create output directory '{}': {e}", iter_dir.display());
+                    process::exit(1);
+                }
+                let script_path = iter_dir.join(format!("{safe_model}.forma"));
+                if let Err(e) = std::fs::write(&script_path, &src) {
+                    eprintln!("ERR: cannot write script copy '{}': {e}", script_path.display());
+                    process::exit(1);
+                }
+                if is_render_cmd {
+                    render_path = Some(match render_path {
+                        Some(p) if is_bare_filename(&p) => iter_dir.join(p),
+                        Some(p) => p,
+                        None => iter_dir.join(format!("{safe_model}_preview.png")),
+                    });
+                } else if is_draw_cmd {
+                    draw_path = Some(match draw_path {
+                        Some(p) if is_bare_filename(&p) => iter_dir.join(p),
+                        Some(p) => p,
+                        None => iter_dir.join(format!("{safe_model}_blueprint.svg")),
+                    });
+                } else {
+                    out_path = Some(match out_path {
+                        Some(p) if is_bare_filename(&p) => iter_dir.join(p),
+                        Some(p) => p,
+                        None => iter_dir.join(format!("{safe_model}.{model_format}")),
+                    });
+                    if !no_render {
+                        render_path = Some(match render_path {
+                            Some(p) if is_bare_filename(&p) => iter_dir.join(p),
+                            Some(p) => p,
+                            None => iter_dir.join(format!("{safe_model}_preview.png")),
+                        });
+                    }
+                    if let Some(p) = draw_path.take() {
+                        draw_path = Some(if is_bare_filename(&p) {
+                            iter_dir.join(p)
+                        } else {
+                            p
+                        });
+                    }
+                }
+                saved_dir = Some(iter_dir.clone());
+            }
+
             if let Some(ref out) = out_path {
                 if export_scene {
                     if let Err(e) = scene.export_scene_path(out) {
@@ -310,12 +525,19 @@ fn main() {
                 }
             }
             if as_json {
-                println!("{}", serde_json::to_string(&obs).unwrap());
+                let mut val = serde_json::to_value(&obs).unwrap();
+                if let (Some(obj), Some(dir)) = (val.as_object_mut(), saved_dir.as_ref()) {
+                    obj.insert(
+                        "saved_dir".to_string(),
+                        serde_json::Value::String(dir.display().to_string()),
+                    );
+                }
+                println!("{}", serde_json::to_string(&val).unwrap());
             } else {
                 println!("{}", obs.text);
-            }
-            if strict && !obs.ok {
-                process::exit(3);
+                if let Some(dir) = saved_dir {
+                    println!("saved: {}", dir.display());
+                }
             }
         }
         Err(e) => {
@@ -326,5 +548,40 @@ fn main() {
             }
             process::exit(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_segment_accepts_safe_names_and_rejects_traversal() {
+        assert_eq!(sanitize_segment("my_tank-turret", "--model").unwrap(), "my_tank-turret");
+        assert_eq!(sanitize_segment("Sandbag Wall 01", "--model").unwrap(), "Sandbag_Wall_01");
+        assert!(sanitize_segment("../evil", "--model").is_err());
+        assert!(sanitize_segment("a/b", "--model").is_err());
+        assert!(sanitize_segment("a\\b", "--model").is_err());
+        assert!(sanitize_segment("   ", "--model").is_err());
+    }
+
+    #[test]
+    fn parse_iteration_number_handles_standard_and_labeled_versions() {
+        assert_eq!(parse_iteration_number("v001"), Some(1));
+        assert_eq!(parse_iteration_number("v012_bevel"), Some(12));
+        assert_eq!(parse_iteration_number("V3-test"), Some(3));
+        assert_eq!(parse_iteration_number("notes"), None);
+        assert_eq!(parse_iteration_number("v001extra"), None);
+    }
+
+    #[test]
+    fn next_iteration_label_increments_from_existing_dirs() {
+        let base = std::env::temp_dir().join(format!("forma_cli_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("v001")).unwrap();
+        std::fs::create_dir_all(base.join("v002_refined")).unwrap();
+        std::fs::create_dir_all(base.join("misc")).unwrap();
+        assert_eq!(next_iteration_label(&base), "v003");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
