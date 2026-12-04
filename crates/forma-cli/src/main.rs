@@ -1,14 +1,18 @@
 //! forma: Unix-composable headless 3D modeling CLI for AI agents.
 //!
 //! Usage:
-//!   forma eval [--dialect pipe|compact] [--unit m|cm|mm|um|in|ft] [--strict|--no-strict] [--json] [--scene] [--model NAME [--iter LABEL] [--models-dir DIR] [--format EXT] [--no-render]] [--out FILE] [--render PNG] [--draw SVG] [file|-]
-//!   forma render [--scene] [--size 512] [--view quad|front|back|right|left|top|iso] --out preview.png [file|-]
-//!   forma draw [--scene] --out blueprint.svg [file|-]
+//!   forma eval [--dialect pipe|compact] [--unit m|cm|mm|um|in|ft] [--strict|--no-strict] [--game] [--max-tris N] [--no-fs] [--allow-import-dir DIR] [--json] [--scene] [--model NAME [--iter LABEL] [--models-dir DIR] [--format EXT] [--no-render]] [--out FILE] [--render PNG] [--draw SVG] [file|-]
+//!   forma render [--scene] [--no-fs] [--allow-import-dir DIR] [--size 512] [--view quad|front|back|right|left|top|iso] --out preview.png [file|-]
+//!   forma draw [--scene] [--no-fs] [--allow-import-dir DIR] --out blueprint.svg [file|-]
+//!   forma inspect [--unit m|cm|mm|um|in|ft] [--yup|--no-yup] [--json] <file.(glb|obj|stl)>
 //!   forma spec [--dialect pipe|compact] [--topic TOPIC] [--gbnf]
 //!   forma version | --version | -V
 
-use forma_core::{Scene, Unit};
-use forma_lang::{eval_script, spec_topic, Dialect, SPEC_COMPACT, SPEC_PIPE, SPEC_PIPE_GBNF};
+use forma_core::{LintOptions, MeshInvariants, Scene, Unit};
+use forma_lang::{
+    eval_script, is_invariant_violation_err, spec_topic, Dialect, SPEC_COMPACT, SPEC_PIPE,
+    SPEC_PIPE_GBNF,
+};
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 use std::process;
@@ -21,10 +25,12 @@ fn print_help() {
         "forma {VERSION} — pure-Rust headless 3D polyhedral modeling engine for AI agents\n\
          \n\
          USAGE:\n\
-           forma eval [--dialect pipe|compact] [--unit m|cm|mm|um|in|ft] [--strict|--no-strict] [--json] [--scene] [--model NAME [--iter LABEL] [--models-dir DIR] [--format glb|obj|stl|3mf|step|blend] [--no-render]] [--out path.(glb|obj|stl|3mf|step|blend)] [--render preview.png] [--size 512] [--view quad|front|back|right|left|top|iso] [--draw blueprint.svg] [file|-]\n\
-           forma render [--scene] [--size 512] [--view quad|front|back|right|left|top|iso] --out preview.png [file|-]\n\
-           forma draw [--scene] --out blueprint.svg [file|-]\n\
-           forma spec [--dialect pipe|compact] [--topic TOPIC] [--gbnf]\n\
+           forma eval [--scene] [--model NAME [--iter LABEL] [--models-dir DIR] [--format EXT] [--no-render]] [--game] [--max-tris N] [--out FILE] [--render PNG] [--view VIEW] [--size 512] [--draw SVG] [--unit UNIT] [--strict|--no-strict] [--no-fs] [--allow-import-dir DIR] [--critique] [--raw-box] [--json] [--dialect pipe|compact] [file|-]\n\
+           forma lint [--unit UNIT] [--strict|--no-strict] [--no-fs] [--allow-import-dir DIR] [--raw-box] [--json] [--dialect pipe|compact] [file|-]\n\
+           forma render [--scene] [--no-fs] [--allow-import-dir DIR] [--size 512] [--view quad|front|back|right|left|top|iso] --out preview.png [file|-]\n\
+           forma draw [--scene] [--no-fs] [--allow-import-dir DIR] --out blueprint.svg [file|-]\n\
+           forma inspect [--unit m|cm|mm|um|in|ft] [--yup|--no-yup] [--json] <file.(glb|obj|stl)>\n\
+           forma spec [--dialect pipe|compact] [--topic deform|curves|uv|remesh|scene] [--gbnf]\n\
            forma version | --version | -V\n\
            forma --help\n\
          \n\
@@ -33,14 +39,30 @@ fn print_help() {
            and saves <NAME>.forma, <NAME>.<format> (default glb), and <NAME>_preview.png.\n\
            <models_dir> resolves from: --models-dir > FORMA_MODELS_DIR env > sibling '{DEFAULT_MODELS_DIR_NAME}' > ./{DEFAULT_MODELS_DIR_NAME}.\n\
          \n\
+         KEY OPTIONS:\n\
+           --scene               Export/render/draw ALL named parts together\n\
+                                 (default without --scene exports ONLY the last-modified part)\n\
+           --game                Allow open surfaces (card/poly2d/delete_faces) while enforcing NM=0, NaN=0\n\
+           --max-tris N          Fail with exit code 3 if total scene triangles exceed N\n\
+           --out, -o FILE        Export mesh (.glb, .obj, .stl, .3mf, .step, .blend)\n\
+           --render PNG          Render studio preview PNG (combine with --scene for full assembly)\n\
+           --view VIEW           Preview angle: quad|front|back|right|left|top|iso (default: quad)\n\
+           --size PX             Preview PNG size in pixels (default: 512)\n\
+           --draw SVG            Emit 3-view orthographic blueprint SVG (combine with --scene for full assembly)\n\
+           --unit, -u UNIT       Model unit: m|cm|mm|um|in|ft (default: m)\n\
+           --strict/--no-strict  Enforce watertight manifold geometry (default: --strict)\n\
+           --critique            Run deterministic craftsmanship lint & assembly contact checks\n\
+           --json                Emit machine-readable JSON observation to stdout\n\
+         \n\
+         EXAMPLES:\n\
+           forma eval --scene --out scene.glb --render preview.png scene.forma\n\
+           forma spec --topic deform     # also: curves, uv, remesh, scene\n\
+         \n\
          EXIT CODES:\n\
            0  Success\n\
            1  Script, I/O, or export error\n\
            2  Invalid CLI usage or flag\n\
-           3  Strict manifold/invariant check failed\n\
-         \n\
-         Reads modeling commands from file or stdin, runs automatic topological invariant checks,\n\
-         emits compact spatial/topological diagnostics to stdout, and exports deterministically."
+           3  Strict manifold/invariant check failed"
     );
 }
 
@@ -211,13 +233,107 @@ fn main() {
             }
             return;
         }
-        "eval" | "render" | "draw" => {}
+        "inspect" => {
+            let mut unit = Unit::default();
+            let mut as_json = false;
+            let mut yup: Option<bool> = None;
+            let mut mesh_file: Option<String> = None;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--unit" | "-u" => {
+                        if i + 1 >= args.len() {
+                            eprintln!("ERR: --unit requires value (m|cm|mm|um|in|ft)");
+                            process::exit(2);
+                        }
+                        unit = Unit::parse(&args[i + 1]).unwrap_or_else(|e| {
+                            eprintln!("ERR: {e}");
+                            process::exit(2);
+                        });
+                        i += 2;
+                    }
+                    "--json" => {
+                        as_json = true;
+                        i += 1;
+                    }
+                    "--yup" => {
+                        yup = Some(true);
+                        i += 1;
+                    }
+                    "--no-yup" => {
+                        yup = Some(false);
+                        i += 1;
+                    }
+                    arg if arg.starts_with('-') => {
+                        eprintln!("ERR: unknown flag '{arg}' for `forma inspect`. Run `forma --help`.");
+                        process::exit(2);
+                    }
+                    arg if mesh_file.is_none() => {
+                        mesh_file = Some(arg.to_string());
+                        i += 1;
+                    }
+                    arg => {
+                        eprintln!("ERR: unexpected extra argument '{arg}' for `forma inspect`");
+                        process::exit(2);
+                    }
+                }
+            }
+            let Some(path_str) = mesh_file else {
+                eprintln!("ERR: `forma inspect` requires a mesh file (.glb, .obj, or .stl)");
+                process::exit(2);
+            };
+            let path = PathBuf::from(&path_str);
+            let t0 = std::time::Instant::now();
+            match forma_core::import::import_mesh_with_opts(&path, yup) {
+                Ok(mesh) => {
+                    let inv = MeshInvariants::compute(&mesh);
+                    let feats = forma_core::features::extract_features(&mesh);
+                    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    let name = path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("mesh");
+                    let text = format!(
+                        "OK [{ms:.2}ms]\n{}\n{}",
+                        inv.summary_line(name),
+                        feats.summary(name, unit)
+                    );
+                    if as_json {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "ok": true,
+                                "elapsed_ms": ms,
+                                "part": name,
+                                "unit": unit.symbol(),
+                                "invariants": inv,
+                                "features": feats,
+                                "text": text,
+                            })
+                        );
+                    } else {
+                        println!("{text}");
+                    }
+                }
+                Err(e) => {
+                    if as_json {
+                        println!("{}", serde_json::json!({ "ok": false, "error": e }));
+                    } else {
+                        eprintln!("ERR: {e}");
+                    }
+                    process::exit(1);
+                }
+            }
+            return;
+        }
+        "eval" | "lint" | "render" | "draw" => {}
         other => {
             eprintln!("ERR: unknown subcommand '{other}'. Run `forma --help`.");
             process::exit(2);
         }
     }
 
+    let is_lint_cmd = args[0] == "lint";
     let is_render_cmd = args[0] == "render";
     let is_draw_cmd = args[0] == "draw";
     let mut dialect = Dialect::Pipe;
@@ -225,6 +341,10 @@ fn main() {
     let mut strict = true;
     let mut game_mode = false;
     let mut max_tris: Option<usize> = None;
+    let mut allow_fs_import = true;
+    let mut fs_import_root: Option<PathBuf> = None;
+    let mut critique = is_lint_cmd;
+    let mut include_raw_box = false;
     let mut as_json = false;
     let mut export_scene = false;
     let mut out_path: Option<PathBuf> = None;
@@ -372,6 +492,26 @@ fn main() {
                 }));
                 i += 2;
             }
+            "--no-fs" => {
+                allow_fs_import = false;
+                i += 1;
+            }
+            "--allow-import-dir" | "--fs-root" => {
+                if i + 1 >= args.len() {
+                    eprintln!("ERR: {} requires a directory path", args[i]);
+                    process::exit(2);
+                }
+                fs_import_root = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--critique" => {
+                critique = true;
+                i += 1;
+            }
+            "--raw-box" => {
+                include_raw_box = true;
+                i += 1;
+            }
             "--json" => {
                 as_json = true;
                 i += 1;
@@ -447,6 +587,8 @@ fn main() {
     let mut scene = Scene::new();
     scene.strict_manifold = strict;
     scene.allow_open_surfaces = game_mode;
+    scene.allow_fs_import = allow_fs_import;
+    scene.fs_import_root = fs_import_root;
     if let Some(u) = unit {
         scene.unit = u;
     }
@@ -457,7 +599,11 @@ fn main() {
             let over_tri_budget = max_tris.is_some_and(|limit| total_tris > limit);
             if (strict && !obs.ok) || over_tri_budget {
                 if as_json {
-                    println!("{}", serde_json::to_string(&obs).unwrap());
+                    println!(
+                        "{}",
+                        serde_json::to_string(&obs)
+                            .expect("Observation serialization is infallible")
+                    );
                 } else {
                     println!("{}", obs.text);
                     if let Some(limit) = max_tris {
@@ -516,6 +662,14 @@ fn main() {
                 saved_dir = Some(iter_dir.clone());
             }
 
+            let total_objs = scene.part_names().len() + scene.total_instance_count();
+            let wrote_any = out_path.is_some() || render_path.is_some() || draw_path.is_some();
+            if !export_scene && wrote_any && total_objs > 1 {
+                let last = scene.last_part_name().unwrap_or("last");
+                eprintln!(
+                    "NOTE: scene has {total_objs} objects, but exported/rendered only the last part ('{last}') because --scene was not set. Pass --scene to export/render all {total_objs} objects together."
+                );
+            }
             if let Some(ref out) = out_path {
                 if export_scene {
                     if let Err(e) = scene.export_scene_path(out) {
@@ -549,20 +703,58 @@ fn main() {
                     process::exit(1);
                 }
             }
-            if as_json {
-                let mut val = serde_json::to_value(&obs).unwrap();
-                if let (Some(obj), Some(dir)) = (val.as_object_mut(), saved_dir.as_ref()) {
-                    obj.insert(
-                        "saved_dir".to_string(),
-                        serde_json::Value::String(dir.display().to_string()),
+            let lint_report = if critique {
+                let opts = LintOptions {
+                    include_raw_box,
+                    ..Default::default()
+                };
+                Some(scene.lint(opts))
+            } else {
+                None
+            };
+            if is_lint_cmd {
+                let rep = lint_report.expect("is_lint_cmd forces critique = true");
+                if as_json {
+                    println!(
+                        "{}",
+                        serde_json::to_string(&rep)
+                            .expect("LintReport serialization is infallible")
                     );
+                } else {
+                    println!("{}", rep.full_text());
                 }
-                println!("{}", serde_json::to_string(&val).unwrap());
+            } else if as_json {
+                let mut val = serde_json::to_value(&obs)
+                    .expect("Observation serialization is infallible");
+                if let Some(obj) = val.as_object_mut() {
+                    if let Some(rep) = lint_report {
+                        obj.insert(
+                            "lint".into(),
+                            serde_json::to_value(&rep)
+                                .expect("LintReport serialization is infallible"),
+                        );
+                    }
+                    if let Some(dir) = saved_dir.as_ref() {
+                        obj.insert(
+                            "saved_dir".into(),
+                            serde_json::Value::String(dir.display().to_string()),
+                        );
+                    }
+                }
+                println!("{}", val);
             } else {
                 println!("{}", obs.text);
+                if let Some(rep) = lint_report {
+                    if let Some(crit) = rep.critique_text() {
+                        println!("{crit}");
+                    }
+                }
                 if let Some(dir) = saved_dir {
                     println!("saved: {}", dir.display());
                 }
+            }
+            if strict && !obs.ok {
+                process::exit(3);
             }
         }
         Err(e) => {
@@ -570,6 +762,9 @@ fn main() {
                 println!("{}", serde_json::json!({ "ok": false, "error": e }));
             } else {
                 eprintln!("ERR: {e}");
+            }
+            if strict && is_invariant_violation_err(&e) {
+                process::exit(3);
             }
             process::exit(1);
         }

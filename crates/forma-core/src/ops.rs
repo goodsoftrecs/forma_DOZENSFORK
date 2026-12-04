@@ -30,7 +30,7 @@ pub fn extrude_faces(
     } else {
         let mut s = Vec3::ZERO;
         for &fi in &selected {
-            s = s + mesh.face_normal(fi);
+            s += mesh.face_normal(fi);
         }
         s.normalized()
     };
@@ -47,7 +47,7 @@ pub fn extrude_faces(
     // through it. It is a pocket: subtract the swept prism from the part instead.
     let mut own_normal = Vec3::ZERO;
     for &fi in &selected {
-        own_normal = own_normal + mesh.face_normal(fi) * mesh.face_area(fi);
+        own_normal += mesh.face_normal(fi) * mesh.face_area(fi);
     }
     if offset.dot(own_normal) < 0.0 {
         return extrude_inward_pocket(mesh, &selected, offset, dist, op_id);
@@ -121,12 +121,12 @@ fn extrude_inward_pocket(
         let n = fv.len();
         for i in 0..n {
             let v = fv[i];
-            if !top.contains_key(&v) {
+            top.entry(v).or_insert_with(|| {
                 let t = tool.add_vert(mesh.verts[v]);
                 let b = tool.add_vert(mesh.verts[v] + offset);
-                top.insert(v, t);
                 bot.insert(v, b);
-            }
+                t
+            });
             dir_edges.insert((v, fv[(i + 1) % n]));
         }
     }
@@ -293,16 +293,36 @@ pub fn bevel_edges_with_warning(
     if width <= 1e-7 {
         return Ok((mesh.clone(), None));
     }
-    let segments = segments.clamp(1, 8);
+    let mut warnings: Vec<String> = Vec::new();
+    let clamped_segs = segments.clamp(1, 8);
+    if segments != clamped_segs {
+        warnings.push(format!(
+            "bevel: segs={segments} clamped to {clamped_segs} (supported range 1..=8)"
+        ));
+    }
+    let segments = clamped_segs;
     let edges = sel.select(mesh);
     if edges.is_empty() {
         return Err("bevel: edge selector matched 0 edges".into());
     }
 
+    let join_warnings = |ws: Vec<String>| -> Option<String> {
+        if ws.is_empty() {
+            None
+        } else {
+            Some(ws.join("; "))
+        }
+    };
+
     // Specialized exact path 1: Vertical edges of a Z-prism/box (with or without holes)
     if matches!(sel, EdgeSelector::Vertical) {
-        if let Some(filleted) = try_bevel_vertical_prism(mesh, width, segments, op_id) {
-            return Ok((filleted, None));
+        if let Some((filleted, clamped_w)) = try_bevel_vertical_prism(mesh, width, segments, op_id) {
+            if let Some(w_used) = clamped_w {
+                warnings.push(format!(
+                    "bevel: width={width} clamped to {w_used:.4} to fit edge geometry"
+                ));
+            }
+            return Ok((filleted, join_warnings(warnings)));
         }
     }
 
@@ -313,21 +333,29 @@ pub fn bevel_edges_with_warning(
     ) {
         let do_top = matches!(sel, EdgeSelector::TopRim | EdgeSelector::OuterRim);
         let do_bot = matches!(sel, EdgeSelector::BottomRim | EdgeSelector::OuterRim);
-        if let Some(beveled) = try_bevel_z_rims(mesh, width, segments, do_top, do_bot, op_id) {
-            return Ok((beveled, None));
+        if let Some((beveled, clamped_w)) = try_bevel_z_rims(mesh, width, segments, do_top, do_bot, op_id) {
+            if let Some(w_used) = clamped_w {
+                warnings.push(format!(
+                    "bevel: width={width} clamped to {w_used:.4} to fit edge geometry"
+                ));
+            }
+            return Ok((beveled, join_warnings(warnings)));
         }
     }
 
     // General path: chamfer/bevel arbitrary selected edges via vertex-split & corner bridging
-    let warn = if segments > 1 {
-        Some(format!(
+    if segments > 1 {
+        warnings.push(format!(
             "bevel: segs={segments} is only supported on prism/rim edges; fell back to 1-segment chamfer"
-        ))
-    } else {
-        None
-    };
-    let out = bevel_general_polyhedron(mesh, &edges, width, op_id)?;
-    Ok((out, warn))
+        ));
+    }
+    let (out, clamped_w) = bevel_general_polyhedron(mesh, &edges, width, op_id)?;
+    if let Some(w_used) = clamped_w {
+        warnings.push(format!(
+            "bevel: width={width} clamped to {w_used:.4} to fit edge geometry"
+        ));
+    }
+    Ok((out, join_warnings(warnings)))
 }
 
 fn simplify_collinear_2d(pts: &[(f64, f64)], rel_eps: f64) -> Vec<(f64, f64)> {
@@ -337,7 +365,11 @@ fn simplify_collinear_2d(pts: &[(f64, f64)], rel_eps: f64) -> Vec<(f64, f64)> {
             cur.push(p);
         }
     }
-    if cur.len() > 1 && (cur[0].0 - cur.last().unwrap().0).hypot(cur[0].1 - cur.last().unwrap().1) <= 1e-12 {
+    if cur.len() > 1
+        && cur
+            .last()
+            .is_some_and(|&last| (cur[0].0 - last.0).hypot(cur[0].1 - last.1) <= 1e-12)
+    {
         cur.pop();
     }
     let mut changed = true;
@@ -641,12 +673,13 @@ fn try_bevel_vertical_prism(
     radius: f64,
     segments: usize,
     op_id: u32,
-) -> Option<PolyMesh> {
+) -> Option<(PolyMesh, Option<f64>)> {
     let ZPrismFootprint { z0, z1, outer: poly, holes } = extract_z_prism_footprint(mesh)?;
     let n = poly.len();
     let mut rounded: Vec<(f64, f64)> = Vec::with_capacity(n * (segments + 1));
     let cos_sharp_thresh = 20.0_f64.to_radians().cos();
     let mut beveled_any = false;
+    let mut min_clamped_d: Option<f64> = None;
 
     for i in 0..n {
         let prev = poly[(i + n - 1) % n];
@@ -670,6 +703,9 @@ fn try_bevel_vertical_prism(
         beveled_any = true;
 
         let d = radius.min(l1 * 0.45).min(l2 * 0.45);
+        if d < radius - 1e-9 {
+            min_clamped_d = Some(min_clamped_d.map_or(d, |m| m.min(d)));
+        }
         let p_start = (curr.0 + u1.0 * d, curr.1 + u1.1 * d);
         let p_end = (curr.0 + u2.0 * d, curr.1 + u2.1 * d);
 
@@ -732,12 +768,15 @@ fn try_bevel_vertical_prism(
     }
     res.smooth_angle_deg = mesh.smooth_angle_deg;
     res.weighted_normals = mesh.weighted_normals;
-    Some(res)
+    Some((res, min_clamped_d))
 }
+
+type ZPrismRing = (Vec<(f64, f64)>, f64);
+type TaggedZPrismRing<'a> = (Vec<(f64, f64)>, f64, &'a str);
 
 /// Extract ordered horizontal rings `(poly_xy, z)` from bottom face to top face on a Z-prism
 /// (including prisms that already have a top or bottom bevel!). Returns `None` if mesh is not a layered Z-prism.
-fn extract_z_prism_rings(mesh: &PolyMesh, bot_fi: usize, top_fi: usize, z_tol: f64) -> Option<Vec<(Vec<(f64, f64)>, f64)>> {
+fn extract_z_prism_rings(mesh: &PolyMesh, bot_fi: usize, top_fi: usize, z_tol: f64) -> Option<Vec<ZPrismRing>> {
     let bot_raw = &mesh.faces[bot_fi].verts;
     let top_raw = &mesh.faces[top_fi].verts;
     let n = bot_raw.len();
@@ -802,7 +841,7 @@ fn extract_z_prism_rings(mesh: &PolyMesh, bot_fi: usize, top_fi: usize, z_tol: f
             }
             next_ring[nj] = v_up;
         }
-        if next_ring.iter().any(|&x| x == usize::MAX) {
+        if next_ring.contains(&usize::MAX) {
             return None;
         }
         // Mark strip quads visited
@@ -986,7 +1025,7 @@ fn try_bevel_z_rims(
     do_top: bool,
     do_bot: bool,
     op_id: u32,
-) -> Option<PolyMesh> {
+) -> Option<(PolyMesh, Option<f64>)> {
     let bb = mesh.aabb();
     let z0 = bb.min.z;
     let z1 = bb.max.z;
@@ -1016,7 +1055,7 @@ fn try_bevel_z_rims(
     };
 
     // Build final ring stack `(poly_xy, z, tag_from_prev)` preserving untouched ends!
-    let mut final_rings: Vec<(Vec<(f64, f64)>, f64, &str)> = Vec::new();
+    let mut final_rings: Vec<TaggedZPrismRing<'_>> = Vec::new();
 
     // Determine vertical span available at bottom & top, AND clamp against 2D cap XY inradius!
     let bot_avail = existing[1].1 - existing[0].1;
@@ -1035,6 +1074,14 @@ fn try_bevel_z_rims(
         let wt = width.min(top_avail * 0.9).min(top_xy_max);
         (wb, wt)
     };
+
+    let mut clamped_w: Option<f64> = None;
+    if do_bot && bot_is_vert && w_bot < width - 1e-9 {
+        clamped_w = Some(clamped_w.map_or(w_bot, |m| m.min(w_bot)));
+    }
+    if do_top && top_is_vert && w_top < width - 1e-9 {
+        clamped_w = Some(clamped_w.map_or(w_top, |m| m.min(w_top)));
+    }
 
     // Bottom end
     if do_bot && bot_is_vert && w_bot > 1e-7 {
@@ -1087,7 +1134,7 @@ fn try_bevel_z_rims(
     }
 
     // Deduplicate consecutive rings at virtually identical Z & XY
-    let mut clean_rings: Vec<(Vec<(f64, f64)>, f64, &str)> = Vec::with_capacity(final_rings.len());
+    let mut clean_rings: Vec<TaggedZPrismRing<'_>> = Vec::with_capacity(final_rings.len());
     for r in final_rings {
         if let Some(prev) = clean_rings.last() {
             if (prev.1 - r.1).abs() < 1e-7 && is_same_xy(&prev.0, &r.0) {
@@ -1127,7 +1174,12 @@ fn try_bevel_z_rims(
         }
     }
     // Top cap
-    let top_f: SmallVec<[usize; 4]> = rings.last().unwrap().iter().copied().collect();
+    let top_f: SmallVec<[usize; 4]> = rings
+        .last()
+        .expect("prism bevel produces at least two rings")
+        .iter()
+        .copied()
+        .collect();
     m.add_face(top_f, op_id, Some("top"));
     if let Some(mid) = uniform_mat {
         for f in &mut m.faces {
@@ -1135,7 +1187,7 @@ fn try_bevel_z_rims(
         }
     }
     m.ensure_outward_winding();
-    Some(m)
+    Some((m, clamped_w))
 }
 
 /// General polyhedral chamfer for arbitrary selected edges via per-face corner shrinking.
@@ -1144,7 +1196,7 @@ fn bevel_general_polyhedron(
     selected_edges: &[(usize, usize)],
     width: f64,
     op_id: u32,
-) -> Result<PolyMesh, String> {
+) -> Result<(PolyMesh, Option<f64>), String> {
     let sel_set: HashSet<(usize, usize)> = selected_edges.iter().copied().collect();
     let mut out = PolyMesh::new();
     out.materials = mesh.materials.clone();
@@ -1165,6 +1217,8 @@ fn bevel_general_polyhedron(
             unaffected_map.insert(vi, out.add_vert(p));
         }
     }
+
+    let mut min_clamped_w: Option<f64> = None;
 
     for (fi, f) in mesh.faces.iter().enumerate() {
         let c = mesh.face_centroid(fi);
@@ -1188,10 +1242,18 @@ fn bevel_general_polyhedron(
                 let l_next = (mesh.verts[next] - p).len();
                 let mut shift = Vec3::ZERO;
                 if e_prev_sel {
-                    shift = shift + d_prev * width.min(l_prev * 0.35);
+                    let eff = width.min(l_prev * 0.35);
+                    if eff < width - 1e-9 {
+                        min_clamped_w = Some(min_clamped_w.map_or(eff, |m| m.min(eff)));
+                    }
+                    shift += d_prev * eff;
                 }
                 if e_next_sel {
-                    shift = shift + d_next * width.min(l_next * 0.35);
+                    let eff = width.min(l_next * 0.35);
+                    if eff < width - 1e-9 {
+                        min_clamped_w = Some(min_clamped_w.map_or(eff, |m| m.min(eff)));
+                    }
+                    shift += d_next * eff;
                 }
                 if shift.len_sq() < 1e-12 {
                     p.lerp(c, 0.1)
@@ -1199,7 +1261,12 @@ fn bevel_general_polyhedron(
                     p + shift
                 }
             } else {
-                p.lerp(c, (width / (p - c).len().max(1e-6)).min(0.35))
+                let dist = (p - c).len().max(1e-6);
+                let max_eff = dist * 0.35;
+                if max_eff < width - 1e-9 {
+                    min_clamped_w = Some(min_clamped_w.map_or(max_eff, |m| m.min(max_eff)));
+                }
+                p.lerp(c, (width / dist).min(0.35))
             };
             let nvi = out.add_vert(np);
             face_corner_map.insert((fi, v), nvi);
@@ -1209,9 +1276,11 @@ fn bevel_general_polyhedron(
         out.faces[out_fi].mat_id = f.mat_id;
     }
 
-    // Bridge bevel quads across every edge touching affected vertices
+    // Bridge bevel quads across every edge touching affected vertices (sorted for deterministic output)
     let adj = mesh.build_adjacency();
-    for (&(u, v), inc_faces) in &adj.edge_faces {
+    let mut sorted_edges: Vec<_> = adj.edge_faces.iter().collect();
+    sorted_edges.sort_unstable_by_key(|(&k, _)| k);
+    for (&(u, v), inc_faces) in sorted_edges {
         if inc_faces.len() != 2 {
             continue;
         }
@@ -1250,8 +1319,8 @@ fn bevel_general_polyhedron(
         }
     }
 
-    // Fill vertex corner patches for every affected vertex
-    let mut v_to_faces: HashMap<usize, Vec<usize>> = HashMap::new();
+    // Fill vertex corner patches for every affected vertex (BTreeMap for deterministic order)
+    let mut v_to_faces: std::collections::BTreeMap<usize, Vec<usize>> = std::collections::BTreeMap::new();
     for (fi, f) in mesh.faces.iter().enumerate() {
         for &vi in &f.verts {
             if affected_verts.contains(&vi) {
@@ -1266,7 +1335,7 @@ fn bevel_general_polyhedron(
         // Order incident corners angularly around average vertex normal
         let mut vn = Vec3::ZERO;
         for &fi in &inc {
-            vn = vn + mesh.face_normal(fi);
+            vn += mesh.face_normal(fi);
         }
         let vn = vn.normalized();
         let u_ax = if vn.x.abs() < 0.9 {
@@ -1293,7 +1362,7 @@ fn bevel_general_polyhedron(
 
     out.weld_and_clean(1e-6);
     out.ensure_outward_winding();
-    Ok(out)
+    Ok((out, min_clamped_w))
 }
 
 /// Exact Catmull-Clark subdivision (`levels` iterations) on closed manifold polyhedral meshes.
@@ -1339,14 +1408,14 @@ fn catmull_clark_step(mesh: &PolyMesh, crease_cos: Option<f64>, op_id: u32) -> P
         let k = f.verts.len();
         let mut sum = Vec3::ZERO;
         for &vi in &f.verts {
-            sum = sum + mesh.verts[vi];
+            sum += mesh.verts[vi];
         }
         let fp = if k > 0 { sum / (k as f64) } else { Vec3::ZERO };
         face_pts.push(fp);
         for i in 0..k {
             let vi = f.verts[i];
             let vj = f.verts[(i + 1) % k];
-            v_face_sum[vi] = v_face_sum[vi] + fp;
+            v_face_sum[vi] += fp;
             v_face_cnt[vi] += 1;
             if vi != vj {
                 let (u, v) = if vi < vj { (vi, vj) } else { (vj, vi) };
@@ -1397,14 +1466,14 @@ fn catmull_clark_step(mesh: &PolyMesh, crease_cos: Option<f64>, op_id: u32) -> P
         edge_keys.push(key);
         edge_pts.push(ep);
 
-        v_edge_sum[u] = v_edge_sum[u] + mid;
+        v_edge_sum[u] += mid;
         v_edge_cnt[u] += 1;
-        v_edge_sum[v] = v_edge_sum[v] + mid;
+        v_edge_sum[v] += mid;
         v_edge_cnt[v] += 1;
         if run == 1 || is_sharp_crease {
-            v_bnd_sum[u] = v_bnd_sum[u] + mid;
+            v_bnd_sum[u] += mid;
             v_bnd_cnt[u] += 1;
-            v_bnd_sum[v] = v_bnd_sum[v] + mid;
+            v_bnd_sum[v] += mid;
             v_bnd_cnt[v] += 1;
         }
         i = j;
@@ -1413,6 +1482,8 @@ fn catmull_clark_step(mesh: &PolyMesh, crease_cos: Option<f64>, op_id: u32) -> P
     let n_edges = edge_keys.len();
     let mut out = PolyMesh::new();
     out.materials = mesh.materials.clone();
+    out.smooth_angle_deg = mesh.smooth_angle_deg;
+    out.weighted_normals = mesh.weighted_normals;
     out.verts.reserve(n_verts + n_faces + n_edges);
     out.faces.reserve(n_faces * 4);
 
@@ -2060,6 +2131,8 @@ pub fn decimate_mesh(
     // Compact live vertices and triangles into output PolyMesh
     let mut out = PolyMesh::new();
     out.materials = mesh.materials.clone();
+    out.smooth_angle_deg = mesh.smooth_angle_deg;
+    out.weighted_normals = mesh.weighted_normals;
     let mut remap: Vec<Option<usize>> = vec![None; verts.len()];
     for (ti, (t, mat_id, tags)) in tris.into_iter().enumerate() {
         if !alive_tri[ti] { continue; }
